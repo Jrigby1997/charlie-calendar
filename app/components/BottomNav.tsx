@@ -1,6 +1,6 @@
 'use client'
 
-type View = 'home' | 'calendar' | 'recipes' | 'tasks' | 'maintenance'
+type View = 'home' | 'calendar' | 'recipes' | 'tasks' | 'maintenance' | 'freezedry'
 
 interface BottomNavProps {
   currentView: View
