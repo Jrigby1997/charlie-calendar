@@ -21,6 +21,7 @@ import BottomNav from './components/BottomNav'
 import { PRESET_INGREDIENTS } from '@/lib/presetIngredients'
 import HomescreenView from './components/HomescreenView'
 import MaintenanceView from './components/MaintenanceView'
+import FreezeDryView from './components/FreezeDryView'
 import AddSpecialDayModal, { SpecialDay } from './components/AddSpecialDayModal'
 
 type Event = {
@@ -83,7 +84,7 @@ export default function Home() {
   const [newEventDate, setNewEventDate] = useState<string>('')
   const [newEventTime, setNewEventTime] = useState<string>('')
   const [eventExceptions, setEventExceptions] = useState<any[]>([])
-  const [currentView, setCurrentView] = useState<'home' | 'calendar' | 'recipes' | 'tasks' | 'maintenance'>('home')
+  const [currentView, setCurrentView] = useState<'home' | 'calendar' | 'recipes' | 'tasks' | 'maintenance' | 'freezedry'>('home')
   const [visibleMembers, setVisibleMembers] = useState<Set<number>>(new Set())
   const [showUnassigned, setShowUnassigned] = useState(true)
   const [mealPlans, setMealPlans] = useState<any[]>([])
@@ -97,6 +98,7 @@ export default function Home() {
   // Feature visibility
   const [showIngredients, setShowIngredients] = useState(true)
   const [showRewards, setShowRewards] = useState(true)
+  const [showFreezeDry, setShowFreezeDry] = useState(false)
   const [tasksSubView, setTasksSubView] = useState<'tasks' | 'rewards'>('tasks')
 
   // Special Days
@@ -371,6 +373,7 @@ export default function Home() {
         setAdminPinHash(data.admin_pin_hash || null)
         setShowIngredients(data.show_ingredients ?? true)
         setShowRewards(data.show_rewards ?? true)
+        setShowFreezeDry(data.show_freeze_dry ?? false)
         if (data.weather_lat && data.weather_lon) {
           const units = data.weather_units || 'fahrenheit'
           setWeatherUnits(units)
@@ -1580,6 +1583,7 @@ async function handleDeleteEvent(id: number, deleteScope?: 'single' | 'all' | 'f
             <NavTab icon="📖" label="Recipes"       active={currentView === 'recipes'}       onClick={() => setCurrentView('recipes')} />
             <NavTab icon="✅" label="Tasks"         active={currentView === 'tasks'}         onClick={() => setCurrentView('tasks')} />
             <NavTab icon="🔧" label="Upkeep"        active={currentView === 'maintenance'}   onClick={() => setCurrentView('maintenance')} />
+            {showFreezeDry && <NavTab icon="❄️" label="Freeze Dry" active={currentView === 'freezedry'} onClick={() => setCurrentView('freezedry')} />}
           </div>
 
           {/* Settings and Sign Out Buttons */}
@@ -1680,6 +1684,14 @@ async function handleDeleteEvent(id: number, deleteScope?: 'single' | 'all' | 'f
               <div className="h-full p-4">
                 <MaintenanceView
                   sectionTitle={familyName ? `${familyName} Maintenance` : 'Maintenance'}
+                  userId={user?.id || ''}
+                  onShowToast={showToast}
+                />
+              </div>
+            ) : currentView === 'freezedry' ? (
+              <div className="h-full p-4">
+                <FreezeDryView
+                  sectionTitle={familyName ? `${familyName} Freeze Dry` : 'Freeze Dry'}
                   userId={user?.id || ''}
                   onShowToast={showToast}
                 />

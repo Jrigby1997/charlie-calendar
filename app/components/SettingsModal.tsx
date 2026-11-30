@@ -49,6 +49,7 @@ export default function SettingsModal({ isOpen, onClose, onSettingsUpdate, onSho
   // Feature visibility
   const [showIngredients, setShowIngredients] = useState(true)
   const [showRewards, setShowRewards] = useState(true)
+  const [showFreezeDry, setShowFreezeDry] = useState(false)
 
   // Admin PIN state
   const [adminPinHash, setAdminPinHash] = useState<string | null>(null)
@@ -310,6 +311,7 @@ export default function SettingsModal({ isOpen, onClose, onSettingsUpdate, onSho
       setAdminPinHash(data.admin_pin_hash || null)
       setShowIngredients(data.show_ingredients ?? true)
       setShowRewards(data.show_rewards ?? true)
+      setShowFreezeDry(data.show_freeze_dry ?? false)
       setWeatherLocation(data.weather_location || '')
       setWeatherLat(data.weather_lat ?? null)
       setWeatherLon(data.weather_lon ?? null)
@@ -436,6 +438,10 @@ export default function SettingsModal({ isOpen, onClose, onSettingsUpdate, onSho
       onShowToast?.('Failed to save settings', 'error')
       return
     }
+
+    // Persist the freeze-dry toggle separately so a missing column (before its
+    // migration is applied) can't fail the whole settings save.
+    await supabase.from('app_settings').update({ show_freeze_dry: showFreezeDry }).eq('user_id', user.id)
 
     onShowToast?.('Settings saved successfully', 'success')
     onSettingsUpdate()
@@ -632,7 +638,8 @@ export default function SettingsModal({ isOpen, onClose, onSettingsUpdate, onSho
 
               <div className="space-y-3">
                 {[{label: 'Ingredients tab (in Recipes)', value: showIngredients, set: setShowIngredients},
-                  {label: 'Rewards (in Tasks)', value: showRewards, set: setShowRewards}]
+                  {label: 'Rewards (in Tasks)', value: showRewards, set: setShowRewards},
+                  {label: '❄️ Freeze-drying module', value: showFreezeDry, set: setShowFreezeDry}]
                   .map(({ label, value, set }) => (
                   <div key={label} className="flex items-center justify-between gap-3">
                     <span className="text-white/80 text-sm">{label}</span>
