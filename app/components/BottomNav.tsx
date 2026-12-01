@@ -6,6 +6,7 @@ interface BottomNavProps {
   currentView: View
   setCurrentView: (view: View) => void
   onSettingsClick: () => void
+  showFreezeDry?: boolean
 }
 
 const tabs: { icon: string; label: string; view: View }[] = [
@@ -16,7 +17,8 @@ const tabs: { icon: string; label: string; view: View }[] = [
   { icon: '🔧', label: 'Upkeep', view: 'maintenance' },
 ]
 
-export default function BottomNav({ currentView, setCurrentView, onSettingsClick }: BottomNavProps) {
+export default function BottomNav({ currentView, setCurrentView, onSettingsClick, showFreezeDry }: BottomNavProps) {
+  const allTabs = showFreezeDry ? [...tabs, { icon: '❄️', label: 'Freeze', view: 'freezedry' as View }] : tabs
   return (
     <nav
       className="
@@ -27,7 +29,7 @@ export default function BottomNav({ currentView, setCurrentView, onSettingsClick
       "
       style={{ minHeight: 56 }}
     >
-      {tabs.map(({ icon, label, view }) => (
+      {allTabs.map(({ icon, label, view }) => (
         <button
           key={view}
           onClick={() => setCurrentView(view)}

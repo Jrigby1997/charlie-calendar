@@ -1810,6 +1810,7 @@ async function handleDeleteEvent(id: number, deleteScope?: 'single' | 'all' | 'f
           currentView={currentView}
           setCurrentView={setCurrentView}
           onSettingsClick={openSettings}
+          showFreezeDry={showFreezeDry}
         />
     </div>
   )

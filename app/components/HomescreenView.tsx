@@ -342,7 +342,7 @@ export default function HomescreenView({
   }
 
   return (
-    <div className="flex-1 overflow-y-auto p-3 md:p-6 space-y-4 pb-20 md:pb-6">
+    <div className="h-full overflow-y-auto p-3 md:p-6 space-y-4 pb-20 md:pb-6">
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
