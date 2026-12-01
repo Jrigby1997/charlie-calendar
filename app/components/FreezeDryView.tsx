@@ -1,240 +1,363 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, type ReactNode } from 'react'
 import { supabase } from '@/lib/supabase'
 import SectionCard from './ui/SectionCard'
 import GlassButton from './ui/GlassButton'
 import PillToggle from './ui/PillToggle'
 import {
-  FdUnit, toGrams, fromGrams, fmtWeight, fmtWater, computeTray, computeBags,
+  type FdUnit, type TrayEntryResult,
+  fmtWeight, fmtWater, computeTrayEntry, computeContainer,
+  inputToGrams, gramsToInput,
 } from '@/lib/freezeDry'
-import { computeMaintenanceStatus } from '@/lib/maintenance'
+import { computeMaintenanceStatus, type MaintenanceItemLike } from '@/lib/maintenance'
 
-type BagSize = { id: number; name: string; tare_grams: number; sort_order: number }
-type TrayType = { id: number; name: string; tare_grams: number; lid_grams: number | null; sort_order: number }
-type Run = { id: number; run_date: string; label: string | null; notes: string | null; created_at: string }
-type RunTray = {
-  id: number; run_id: number; food_label: string | null; tray_name: string | null
-  bare_tare_grams: number; lid_tare_grams: number | null
-  pre_grams: number | null; pre_with_lid: boolean; post_grams: number | null; post_with_lid: boolean
-  notes: string | null; sort_order: number
+type TrayType = { id: number; name: string; tare_grams: number; lid_grams: number | null }
+type ContainerType = { id: number; name: string; tare_grams: number }
+type Run = { id: number; run_date: string; label: string | null }
+type TrayEntry = {
+  id: number; name: string; tray_type_id: number
+  in_grams: number | null; in_with_lid: boolean
+  out_grams: number | null; out_with_lid: boolean
+  run_id: number | null; created_at: string
 }
-type Bag = { id: number; run_tray_id: number; bag_name: string | null; bag_tare_grams: number; gross_grams: number | null; label: string | null; notes: string | null; sort_order: number }
-type OilItem = { id: number; interval_value: number; interval_unit: string | null; uses_since_service: number; last_service_date: string | null; created_at: string; rotation_days_interval: number | null }
+type Container = { id: number; name: string | null; container_type_id: number; gross_grams: number | null; created_at: string }
+type Source = { container_id: number; tray_entry_id: number }
+type OilItem = MaintenanceItemLike & { id: number; uses_since_service: number; is_freeze_dry_oil?: boolean }
 
 type Props = { userId: string; sectionTitle?: string; onShowToast?: (m: string, t: 'success' | 'error') => void }
 
 const UNIT_KEY = 'skylight-fd-unit'
 
+function todayISO(): string {
+  const d = new Date()
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+function fmtDate(iso: string | null | undefined): string {
+  if (!iso) return ''
+  const d = iso.length === 10 ? new Date(iso + 'T00:00:00') : new Date(iso)
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+}
+const hasLid = (t: TrayType | null | undefined) => t?.lid_grams != null && t.lid_grams > 0
+
 export default function FreezeDryView({ userId, sectionTitle, onShowToast }: Props) {
   const [unit, setUnit] = useState<FdUnit>('g')
-  const [subView, setSubView] = useState<'runs' | 'library'>('runs')
+  const [view, setView] = useState<'trays' | 'setup'>('trays')
   const [loading, setLoading] = useState(true)
+  const [needsMigration, setNeedsMigration] = useState(false)
+  const [showRuns, setShowRuns] = useState(false)
 
-  const [bagSizes, setBagSizes] = useState<BagSize[]>([])
   const [trayTypes, setTrayTypes] = useState<TrayType[]>([])
+  const [containerTypes, setContainerTypes] = useState<ContainerType[]>([])
   const [runs, setRuns] = useState<Run[]>([])
-  const [runTrays, setRunTrays] = useState<RunTray[]>([])
-  const [bags, setBags] = useState<Bag[]>([])
+  const [trays, setTrays] = useState<TrayEntry[]>([])
+  const [containers, setContainers] = useState<Container[]>([])
+  const [sources, setSources] = useState<Source[]>([])
   const [oilItem, setOilItem] = useState<OilItem | null>(null)
 
-  // Modals
+  const [trayModal, setTrayModal] = useState<{ editing: TrayEntry | null } | null>(null)
+  const [containerModal, setContainerModal] = useState<{ editing: Container | null; trayId: number | null } | null>(null)
   const [runModal, setRunModal] = useState<{ editing: Run | null } | null>(null)
-  const [trayModal, setTrayModal] = useState<{ runId: number; editing: RunTray | null } | null>(null)
-  const [bagModal, setBagModal] = useState<{ runTrayId: number; editing: Bag | null } | null>(null)
-  const [bagSizeModal, setBagSizeModal] = useState<{ editing: BagSize | null } | null>(null)
   const [trayTypeModal, setTrayTypeModal] = useState<{ editing: TrayType | null } | null>(null)
+  const [containerTypeModal, setContainerTypeModal] = useState<{ editing: ContainerType | null } | null>(null)
 
   const toast = (m: string, t: 'success' | 'error' = 'success') => onShowToast?.(m, t)
 
   useEffect(() => {
-    try { const u = localStorage.getItem(UNIT_KEY); if (u === 'oz' || u === 'g') setUnit(u) } catch {}
+    try { const u = localStorage.getItem(UNIT_KEY); if (u === 'g' || u === 'oz') setUnit(u) } catch {}
   }, [])
   function changeUnit(u: FdUnit) { setUnit(u); try { localStorage.setItem(UNIT_KEY, u) } catch {} }
 
   async function loadData() {
-    setLoading(true)
-    const [bs, tt, r, rt, b, mi] = await Promise.all([
-      supabase.from('freeze_dry_bag_sizes').select('*').eq('user_id', userId).order('sort_order').order('name'),
-      supabase.from('freeze_dry_trays').select('*').eq('user_id', userId).order('sort_order').order('name'),
-      supabase.from('freeze_dry_runs').select('*').eq('user_id', userId).order('run_date', { ascending: false }).order('created_at', { ascending: false }),
-      supabase.from('freeze_dry_run_trays').select('*').eq('user_id', userId).order('sort_order').order('created_at'),
-      supabase.from('freeze_dry_bags').select('*').eq('user_id', userId).order('sort_order').order('created_at'),
+    const [tt, ct, r, te, c, s, mi] = await Promise.all([
+      supabase.from('freeze_dry_trays').select('*').eq('user_id', userId).order('name'),
+      supabase.from('freeze_dry_bag_sizes').select('*').eq('user_id', userId).order('name'),
+      supabase.from('freeze_dry_runs').select('*').eq('user_id', userId).order('run_date', { ascending: false }),
+      supabase.from('freeze_dry_tray_entries').select('*').eq('user_id', userId).order('created_at', { ascending: false }),
+      supabase.from('freeze_dry_containers').select('*').eq('user_id', userId).order('created_at'),
+      supabase.from('freeze_dry_container_sources').select('*').eq('user_id', userId),
       supabase.from('maintenance_items').select('*').eq('user_id', userId),
     ])
-    setBagSizes((bs.data ?? []) as BagSize[])
     setTrayTypes((tt.data ?? []) as TrayType[])
+    setContainerTypes((ct.data ?? []) as ContainerType[])
     setRuns((r.data ?? []) as Run[])
-    setRunTrays((rt.data ?? []) as RunTray[])
-    setBags((b.data ?? []) as Bag[])
-    setOilItem(((mi.data ?? []) as any[]).find(x => x.is_freeze_dry_oil) ?? null)
+    setTrays((te.data ?? []) as TrayEntry[])
+    setContainers((c.data ?? []) as Container[])
+    setSources((s.data ?? []) as Source[])
+    setOilItem(((mi.data ?? []) as OilItem[]).find(x => x.is_freeze_dry_oil) ?? null)
+    // Missing table → the tray-based (v2) migration hasn't been run yet
+    setNeedsMigration([te.error, c.error, s.error].some(e => e && (e.code === 'PGRST205' || e.code === '42P01')))
     setLoading(false)
   }
   useEffect(() => { if (userId) loadData() }, [userId])
 
-  // ── Oil tracking (reuses the Upkeep maintenance system) ──
+  // ── Derived data ──
+  const typeById = new Map(trayTypes.map(t => [t.id, t]))
+  const ctypeById = new Map(containerTypes.map(c => [c.id, c]))
+  const runById = new Map(runs.map(r => [r.id, r]))
+  const trayById = new Map(trays.map(t => [t.id, t]))
+  const results = new Map<number, TrayEntryResult>(trays.map(t => [t.id, computeTrayEntry(typeById.get(t.tray_type_id), t)]))
+  const sourcesOf = (containerId: number) => sources.filter(s => s.container_id === containerId).map(s => s.tray_entry_id)
+  const containersOfTray = (trayId: number) => containers.filter(c => sources.some(s => s.container_id === c.id && s.tray_entry_id === trayId))
+  const containerResult = (c: Container) =>
+    computeContainer(c.gross_grams, ctypeById.get(c.container_type_id)?.tare_grams ?? 0,
+      sourcesOf(c.id).map(id => results.get(id)).filter((x): x is TrayEntryResult => !!x))
+
+  const sortedTrays = [...trays].sort((a, b) =>
+    (a.out_grams == null ? 0 : 1) - (b.out_grams == null ? 0 : 1) || b.created_at.localeCompare(a.created_at))
+
+  function labelText(c: Container): string {
+    const res = containerResult(c)
+    const foods = sourcesOf(c.id).map(id => trayById.get(id)?.name).filter(Boolean).join(' + ')
+    return `${foods || 'Freeze-dried'} — packed ${fmtDate(c.created_at)} — ${fmtWeight(res.food, unit)} dry — add ${fmtWater(res.waterToAdd, unit)} water`
+  }
+  function copyLabel(c: Container) {
+    const text = labelText(c)
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(() => toast('Label copied ✓')).catch(() => window.prompt('Copy this label:', text))
+    } else {
+      window.prompt('Copy this label:', text)
+    }
+  }
+
+  // ── Oil tracking (an Upkeep "uses" item) ──
   async function setupOilTracking() {
-    // Reuse a "Freeze Dryer" asset if present, else create one
     let assetId: number | null = null
     const { data: assets } = await supabase.from('maintenance_assets').select('id, name').eq('user_id', userId)
-    const existing = (assets ?? []).find((a: any) => /freeze/i.test(a.name))
+    const existing = ((assets ?? []) as { id: number; name: string }[]).find(a => /freeze/i.test(a.name))
     if (existing) assetId = existing.id
     if (!assetId) {
       const { data: a, error } = await supabase.from('maintenance_assets').insert({ user_id: userId, name: 'Freeze Dryer', emoji: '❄️' }).select().single()
       if (error || !a) return toast('Failed to set up oil tracking', 'error')
       assetId = a.id
     }
-    const { error: e2 } = await supabase.from('maintenance_items').insert({
+    const { error } = await supabase.from('maintenance_items').insert({
       user_id: userId, asset_id: assetId, name: 'Pump oil change', track_type: 'uses',
-      interval_value: 30, uses_since_service: 0, last_service_date: new Date().toISOString().slice(0, 10), is_freeze_dry_oil: true,
+      interval_value: 30, uses_since_service: 0, last_service_date: todayISO(), is_freeze_dry_oil: true,
     })
-    if (e2) return toast('Failed to set up oil tracking', 'error')
-    toast('Oil tracking set up in Upkeep ✓')
+    if (error) return toast('Failed to set up oil tracking', 'error')
+    toast('Oil tracking added to Upkeep ✓')
     loadData()
   }
-
   async function incrementOil() {
     if (!oilItem) return
     const next = (oilItem.uses_since_service ?? 0) + 1
     await supabase.from('maintenance_items').update({ uses_since_service: next }).eq('id', oilItem.id).eq('user_id', userId)
-    setOilItem({ ...oilItem, uses_since_service: next })
   }
-
   async function logOilChange() {
-    if (!oilItem) return
-    if (!confirm('Log a pump oil change now? This resets the runs-since-oil-change counter to 0.')) return
-    await supabase.from('maintenance_items').update({ uses_since_service: 0, last_service_date: new Date().toISOString().slice(0, 10) }).eq('id', oilItem.id).eq('user_id', userId)
-    setOilItem({ ...oilItem, uses_since_service: 0 })
+    if (!oilItem || !confirm('Log a pump oil change now? This resets the run counter to 0.')) return
+    await supabase.from('maintenance_items').update({ uses_since_service: 0, last_service_date: todayISO() }).eq('id', oilItem.id).eq('user_id', userId)
     toast('Oil change logged ✓')
+    loadData()
   }
 
-  async function deleteRow(table: string, id: number, after: () => void) {
-    const { error } = await supabase.from(table).delete().eq('id', id).eq('user_id', userId)
+  // ── Deletes ──
+  async function deleteTray(t: TrayEntry) {
+    const orphanIds = containersOfTray(t.id).filter(c => sourcesOf(c.id).every(id => id === t.id)).map(c => c.id)
+    const msg = orphanIds.length
+      ? `Delete "${t.name}" and its ${orphanIds.length} container${orphanIds.length === 1 ? '' : 's'}?`
+      : `Delete "${t.name}"?`
+    if (!confirm(msg)) return
+    if (orphanIds.length) await supabase.from('freeze_dry_containers').delete().in('id', orphanIds).eq('user_id', userId)
+    const { error } = await supabase.from('freeze_dry_tray_entries').delete().eq('id', t.id).eq('user_id', userId)
     if (error) return toast('Failed to delete', 'error')
-    after()
+    loadData()
+  }
+  async function deleteContainer(c: Container) {
+    if (!confirm('Delete this container?')) return
+    const { error } = await supabase.from('freeze_dry_containers').delete().eq('id', c.id).eq('user_id', userId)
+    if (error) return toast('Failed to delete', 'error')
+    loadData()
+  }
+  async function deleteRun(r: Run) {
+    if (!confirm(`Delete the ${fmtDate(r.run_date)} run? (Its trays are kept.)`)) return
+    await supabase.from('freeze_dry_runs').delete().eq('id', r.id).eq('user_id', userId)
+    loadData()
+  }
+  async function deleteTrayType(tt: TrayType) {
+    const n = trays.filter(t => t.tray_type_id === tt.id).length
+    if (n) return toast(`"${tt.name}" is used by ${n} tray${n === 1 ? '' : 's'} — can't delete`, 'error')
+    if (!confirm(`Delete tray type "${tt.name}"?`)) return
+    await supabase.from('freeze_dry_trays').delete().eq('id', tt.id).eq('user_id', userId)
+    loadData()
+  }
+  async function deleteContainerType(ct: ContainerType) {
+    const n = containers.filter(c => c.container_type_id === ct.id).length
+    if (n) return toast(`"${ct.name}" is used by ${n} container${n === 1 ? '' : 's'} — can't delete`, 'error')
+    if (!confirm(`Delete container type "${ct.name}"?`)) return
+    await supabase.from('freeze_dry_bag_sizes').delete().eq('id', ct.id).eq('user_id', userId)
+    loadData()
   }
 
   const base = (sectionTitle || 'Freeze Dry').replace(/\s*Freeze Dry\s*$/i, '').trim()
   const title = base ? `${base} Freeze Dry` : 'Freeze Dry'
-
-  const oilStatus = oilItem ? computeMaintenanceStatus(oilItem as any, null) : null
+  const oilStatus = oilItem ? computeMaintenanceStatus(oilItem, null) : null
 
   return (
     <SectionCard className="h-full flex flex-col">
       <div className="flex-shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 md:px-6 pt-4 md:pt-6 pb-3">
         <h2 className="text-lg md:text-2xl font-bold text-white drop-shadow-lg truncate">❄️ {title}</h2>
         <div className="flex items-center gap-2">
-          <PillToggle size="sm" value={unit} onChange={(v) => changeUnit(v as FdUnit)} items={[{ value: 'g', label: 'g' }, { value: 'oz', label: 'oz' }]} />
-          <PillToggle size="sm" value={subView} onChange={(v) => setSubView(v as any)} items={[{ value: 'runs', label: '❄️ Runs' }, { value: 'library', label: '⚖️ Tares' }]} />
+          <PillToggle size="sm" value={unit} onChange={v => changeUnit(v as FdUnit)} items={[{ value: 'g', label: 'g' }, { value: 'oz', label: 'oz' }]} />
+          <PillToggle size="sm" value={view} onChange={v => setView(v as 'trays' | 'setup')} items={[{ value: 'trays', label: 'Trays' }, { value: 'setup', label: '⚙️ Setup' }]} />
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto view-scroll px-4 md:px-6 pb-6 space-y-4">
-        {/* Oil-change card */}
-        <div className="bg-white/5 border border-white/15 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <p className="text-white/70 text-xs font-semibold uppercase tracking-wider mb-1">🛢️ Pump oil change</p>
-            {oilItem ? (
-              <p className={`text-sm font-semibold ${oilStatus?.state === 'overdue' ? 'text-red-300' : oilStatus?.state === 'soon' ? 'text-amber-300' : 'text-white'}`}>
-                {oilItem.uses_since_service} / {oilItem.interval_value} runs since last change{oilStatus?.state === 'overdue' ? ' — overdue!' : oilStatus?.state === 'soon' ? ' — due soon' : ''}
-              </p>
-            ) : (
-              <p className="text-white/50 text-sm">Not tracked yet.</p>
-            )}
+      <div className="flex-1 min-h-0 overflow-y-auto view-scroll px-4 md:px-6 pb-24 md:pb-6 space-y-4">
+        {!loading && needsMigration && (
+          <div className="bg-amber-500/20 border border-amber-400/50 rounded-2xl px-4 py-3 text-sm text-white">
+            <b>One-time setup needed:</b> run <code className="text-amber-200">supabase_migration_freeze_dry_v2.sql</code> in the Supabase SQL editor, then refresh. Trays and bags can&apos;t be saved until then.
           </div>
-          {oilItem ? (
-            <GlassButton size="sm" variant="green" onClick={logOilChange}>Log oil change</GlassButton>
-          ) : (
-            <GlassButton size="sm" onClick={setupOilTracking}>Track oil changes in Upkeep</GlassButton>
-          )}
-        </div>
-
+        )}
         {loading ? (
           <div className="text-white/50 text-center py-12">Loading…</div>
-        ) : subView === 'library' ? (
-          <LibrarySection
-            unit={unit} trayTypes={trayTypes} bagSizes={bagSizes}
-            onAddTray={() => setTrayTypeModal({ editing: null })} onEditTray={(t) => setTrayTypeModal({ editing: t })}
-            onDeleteTray={(t) => deleteRow('freeze_dry_trays', t.id, loadData)}
-            onAddBag={() => setBagSizeModal({ editing: null })} onEditBag={(b) => setBagSizeModal({ editing: b })}
-            onDeleteBag={(b) => deleteRow('freeze_dry_bag_sizes', b.id, loadData)}
+        ) : view === 'setup' ? (
+          <SetupSection
+            unit={unit} trayTypes={trayTypes} containerTypes={containerTypes}
+            onAddTrayType={() => setTrayTypeModal({ editing: null })} onEditTrayType={t => setTrayTypeModal({ editing: t })} onDeleteTrayType={deleteTrayType}
+            onAddContainerType={() => setContainerTypeModal({ editing: null })} onEditContainerType={c => setContainerTypeModal({ editing: c })} onDeleteContainerType={deleteContainerType}
           />
         ) : (
           <>
-            <div className="flex justify-end">
-              <GlassButton size="sm" onClick={() => setRunModal({ editing: null })}>+ New run</GlassButton>
-            </div>
-            {runs.length === 0 ? (
-              <div className="text-center py-12 text-white/50">
-                <p className="text-4xl mb-3">❄️</p>
-                <p className="font-medium text-white/70">No freeze-dry runs yet</p>
-                <p className="text-sm mt-1">Start a run, add the trays you loaded, then weigh them in &amp; out — I&apos;ll do the water math for your Mylar bags.</p>
-              </div>
-            ) : runs.map(run => {
-              const trays = runTrays.filter(t => t.run_id === run.id)
-              return (
-                <div key={run.id} className="bg-white/5 border border-white/15 rounded-2xl overflow-hidden">
-                  <div className="flex items-center gap-3 px-4 py-3 border-b border-white/10 bg-white/5">
-                    <span className="text-xl">❄️</span>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-white font-semibold truncate">{run.label || `Run · ${run.run_date}`}</p>
-                      <p className="text-white/40 text-xs">{run.run_date}{run.notes ? ` · ${run.notes}` : ''}</p>
-                    </div>
-                    <button onClick={() => setTrayModal({ runId: run.id, editing: null })} className="text-white/60 hover:text-white text-xs px-2 py-1 bg-white/8 hover:bg-white/15 rounded-lg border border-white/15 whitespace-nowrap">+ Tray</button>
-                    <button onClick={() => setRunModal({ editing: run })} className="text-white/40 hover:text-white/70 text-sm px-1" title="Edit">✎</button>
-                    <button onClick={() => deleteRow('freeze_dry_runs', run.id, loadData)} className="text-white/30 hover:text-red-300 text-sm px-1" title="Delete">🗑</button>
-                  </div>
-
-                  {trays.length === 0 ? (
-                    <p className="text-white/40 text-sm px-4 py-3">No trays yet — add the trays you loaded into this run.</p>
+            {/* Runs + pump oil */}
+            <div className="bg-white/5 border border-white/15 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-white/70 text-xs font-semibold uppercase tracking-wider">🛢️ Pump oil</p>
+                  {oilItem ? (
+                    <p className={`text-sm font-semibold ${oilStatus?.state === 'overdue' ? 'text-red-300' : oilStatus?.state === 'soon' ? 'text-amber-300' : 'text-white'}`}>
+                      {oilItem.uses_since_service} of {oilItem.interval_value} runs since last change
+                      {oilStatus?.state === 'overdue' ? ' — change now' : oilStatus?.state === 'soon' ? ' — due soon' : ''}
+                    </p>
                   ) : (
-                    <div className="divide-y divide-white/5">
-                      {trays.map(tray => {
-                        const res = computeTray(tray)
-                        const trayBags = bags.filter(b => b.run_tray_id === tray.id)
-                        const bagResults = computeBags(trayBags, res.water)
+                    <p className="text-white/60 text-sm">Not tracked yet</p>
+                  )}
+                </div>
+                <div className="flex gap-2">
+                  <GlassButton size="sm" onClick={() => setRunModal({ editing: null })}>+ Log a run</GlassButton>
+                  {oilItem
+                    ? <GlassButton size="sm" variant="green" onClick={logOilChange}>Oil changed</GlassButton>
+                    : <GlassButton size="sm" onClick={setupOilTracking}>Track oil</GlassButton>}
+                </div>
+              </div>
+              {runs.length > 0 && (
+                <div>
+                  <button onClick={() => setShowRuns(s => !s)} className="text-white/60 hover:text-white text-xs">
+                    {showRuns ? '▾' : '▸'} {runs.length} run{runs.length === 1 ? '' : 's'} logged
+                  </button>
+                  {showRuns && (
+                    <div className="mt-2 space-y-1.5">
+                      {runs.map(r => {
+                        const names = trays.filter(t => t.run_id === r.id).map(t => t.name)
                         return (
-                          <div key={tray.id} className="px-4 py-3">
-                            <div className="flex items-start justify-between gap-2">
-                              <div className="min-w-0">
-                                <p className="text-white text-sm font-semibold truncate">{tray.food_label || 'Tray'}{tray.tray_name ? <span className="text-white/40 font-normal"> · {tray.tray_name}</span> : null}</p>
-                                <p className="text-white/50 text-xs mt-0.5">
-                                  wet {fmtWeight(res.wet, unit)} · dry {fmtWeight(res.dry, unit)} · <span className="text-sky-300 font-semibold">water removed {fmtWeight(res.water, unit)}</span>
-                                </p>
-                              </div>
-                              <div className="flex items-center gap-1 shrink-0">
-                                <button onClick={() => setBagModal({ runTrayId: tray.id, editing: null })} className="text-white/60 hover:text-white text-[11px] px-2 py-0.5 bg-white/8 hover:bg-white/15 rounded-lg border border-white/15">+ Bag</button>
-                                <button onClick={() => setTrayModal({ runId: run.id, editing: tray })} className="text-white/40 hover:text-white/70 text-xs px-1" title="Edit">✎</button>
-                                <button onClick={() => deleteRow('freeze_dry_run_trays', tray.id, loadData)} className="text-white/30 hover:text-red-300 text-xs px-1" title="Delete">🗑</button>
-                              </div>
+                          <div key={r.id} className="flex items-center gap-2 bg-white/5 rounded-lg px-3 py-2">
+                            <div className="flex-1 min-w-0">
+                              <p className="text-white text-sm">{fmtDate(r.run_date)}{r.label ? ` · ${r.label}` : ''}</p>
+                              <p className="text-white/50 text-xs truncate">{names.length ? names.join(', ') : 'No trays selected'}</p>
                             </div>
-
-                            {trayBags.length > 0 && (
-                              <div className="mt-2 space-y-1.5 pl-3 border-l-2 border-white/10">
-                                {trayBags.map((bag, i) => {
-                                  const br = bagResults[i]
-                                  const labelText = `${tray.food_label || bag.label || 'Freeze-dried'} — ${run.run_date} — dry ${fmtWeight(br.dry, unit)}, add ${fmtWater(br.waterToAdd, unit)} water`
-                                  return (
-                                    <div key={bag.id} className="flex items-start justify-between gap-2 bg-white/5 rounded-lg px-3 py-2">
-                                      <div className="min-w-0">
-                                        <p className="text-white text-sm">{bag.label || bag.bag_name || 'Bag'}{bag.bag_name && bag.label ? <span className="text-white/40"> · {bag.bag_name}</span> : null}</p>
-                                        <p className="text-white/50 text-xs">dry {fmtWeight(br.dry, unit)} · <span className="text-emerald-300 font-semibold">add {fmtWater(br.waterToAdd, unit)}</span></p>
-                                      </div>
-                                      <div className="flex items-center gap-1 shrink-0">
-                                        <button onClick={() => { try { navigator.clipboard?.writeText(labelText); toast('Label copied ✓') } catch {} }} className="text-white/50 hover:text-white text-[11px] px-2 py-0.5 bg-white/8 hover:bg-white/15 rounded-lg border border-white/15" title={labelText}>📋 Label</button>
-                                        <button onClick={() => setBagModal({ runTrayId: tray.id, editing: bag })} className="text-white/40 hover:text-white/70 text-xs px-1" title="Edit">✎</button>
-                                        <button onClick={() => deleteRow('freeze_dry_bags', bag.id, loadData)} className="text-white/30 hover:text-red-300 text-xs px-1" title="Delete">🗑</button>
-                                      </div>
-                                    </div>
-                                  )
-                                })}
-                              </div>
-                            )}
+                            <button onClick={() => setRunModal({ editing: r })} className="text-white/50 hover:text-white text-sm px-1" title="Edit">✎</button>
+                            <button onClick={() => deleteRun(r)} className="text-white/40 hover:text-red-300 text-sm px-1" title="Delete">🗑</button>
                           </div>
                         )
                       })}
                     </div>
                   )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between">
+              <p className="text-white/70 text-xs font-semibold uppercase tracking-wider">Trays</p>
+              <GlassButton size="sm" variant="blue" onClick={() => setTrayModal({ editing: null })}>+ Add tray</GlassButton>
+            </div>
+
+            {trays.length === 0 ? (
+              <div className="text-center py-10 text-white/60 bg-white/5 border border-white/15 rounded-2xl px-4">
+                <p className="text-4xl mb-2">🍽️</p>
+                <p className="font-medium text-white/80">No trays yet</p>
+                <p className="text-sm mt-1">Add a tray when you weigh food onto it. Weigh it again when it comes out, then add the bags or jars you fill.</p>
+                {trayTypes.length === 0 && (
+                  <p className="text-sm mt-3">Tip: set up your tray and container weights first in <button className="underline" onClick={() => setView('setup')}>⚙️ Setup</button>.</p>
+                )}
+              </div>
+            ) : sortedTrays.map(t => {
+              const type = typeById.get(t.tray_type_id)
+              const res = results.get(t.id)!
+              const run = t.run_id ? runById.get(t.run_id) : null
+              const tcontainers = containersOfTray(t.id)
+              return (
+                <div key={t.id} className="bg-white/5 border border-white/15 rounded-2xl p-4">
+                  {/* Header */}
+                  <div className="flex items-start gap-2">
+                    <div className="flex-1 min-w-0">
+                      <p className="text-white font-semibold text-base truncate">{t.name}</p>
+                      <p className="text-white/60 text-xs">
+                        {type?.name ?? 'Unknown tray'}{run ? ` · ❄️ run ${fmtDate(run.run_date)}` : ''}
+                        {t.out_grams == null && <span className="ml-1.5 text-amber-300 font-semibold">· waiting to come out</span>}
+                      </p>
+                    </div>
+                    <button onClick={() => setTrayModal({ editing: t })} className="text-white/50 hover:text-white text-sm px-1.5 py-1" title="Edit">✎</button>
+                    <button onClick={() => deleteTray(t)} className="text-white/40 hover:text-red-300 text-sm px-1.5 py-1" title="Delete">🗑</button>
+                  </div>
+
+                  {/* Weights */}
+                  <div className="mt-3 grid grid-cols-2 gap-2">
+                    <div className="bg-white/5 rounded-xl p-2.5">
+                      <p className="text-white/50 text-[11px] uppercase tracking-wide">In</p>
+                      <p className="text-white text-sm font-semibold">{fmtWeight(res.foodIn, unit)} food</p>
+                      <p className="text-white/50 text-[11px]">{fmtWeight(t.in_grams, unit)} on tray{t.in_with_lid ? ', lid on' : ''}</p>
+                    </div>
+                    <div className="bg-white/5 rounded-xl p-2.5">
+                      <p className="text-white/50 text-[11px] uppercase tracking-wide">Out</p>
+                      {t.out_grams == null ? (
+                        <button onClick={() => setTrayModal({ editing: t })} className="mt-0.5 text-sm font-semibold text-sky-300 hover:underline">Weigh out →</button>
+                      ) : (
+                        <>
+                          <p className="text-white text-sm font-semibold">{fmtWeight(res.foodOut, unit)} food</p>
+                          <p className="text-white/50 text-[11px]">{fmtWeight(t.out_grams, unit)} on tray{t.out_with_lid ? ', lid on' : ''}</p>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {res.water != null && (
+                    <p className="mt-2 text-sm text-sky-300 font-semibold">
+                      💧 Water removed: {fmtWeight(res.water, unit)}{res.waterPct != null ? ` (${Math.round(res.waterPct * 100)}%)` : ''}
+                    </p>
+                  )}
+
+                  {/* Containers */}
+                  <div className="mt-3 space-y-1.5">
+                    {tcontainers.map(c => {
+                      const cr = containerResult(c)
+                      const ctype = ctypeById.get(c.container_type_id)
+                      const others = sourcesOf(c.id).filter(id => id !== t.id).map(id => trayById.get(id)?.name).filter(Boolean)
+                      return (
+                        <div key={c.id} className="bg-white/10 border border-white/10 rounded-xl px-3 py-2">
+                          <div className="flex items-start gap-2">
+                            <div className="flex-1 min-w-0">
+                              <p className="text-white text-sm font-medium truncate">{ctype?.name ?? 'Container'}{c.name ? ` · ${c.name}` : ''}</p>
+                              <p className="text-white/70 text-xs">{fmtWeight(cr.food, unit)} food</p>
+                              {cr.waterToAdd != null ? (
+                                <>
+                                  <p className="text-emerald-300 text-sm font-semibold">Add {fmtWater(cr.waterToAdd, unit)} water</p>
+                                  {cr.pendingSources > 0 && <p className="text-amber-300 text-[11px]">Partial — {cr.pendingSources} tray{cr.pendingSources > 1 ? 's' : ''} not weighed out yet</p>}
+                                </>
+                              ) : (
+                                <p className="text-amber-300 text-xs font-medium">Weigh the tray{cr.pendingSources > 1 ? 's' : ''} out to get the water amount</p>
+                              )}
+                              {others.length > 0 && <p className="text-white/50 text-[11px]">🔗 also from {others.join(', ')}</p>}
+                            </div>
+                            <button onClick={() => copyLabel(c)} className="text-white/70 hover:text-white text-xs px-2 py-1 bg-white/10 rounded-lg border border-white/15" title="Copy label text">📋 Label</button>
+                            <button onClick={() => setContainerModal({ editing: c, trayId: t.id })} className="text-white/50 hover:text-white text-sm px-1" title="Edit">✎</button>
+                            <button onClick={() => deleteContainer(c)} className="text-white/40 hover:text-red-300 text-sm px-1" title="Delete">🗑</button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                    <button onClick={() => setContainerModal({ editing: null, trayId: t.id })} className="w-full text-sm text-white/70 hover:text-white py-2 rounded-xl border border-dashed border-white/25 hover:border-white/45 transition-colors">
+                      + Bag / jar from this tray
+                    </button>
+                  </div>
                 </div>
               )
             })}
@@ -242,55 +365,81 @@ export default function FreezeDryView({ userId, sectionTitle, onShowToast }: Pro
         )}
       </div>
 
-      {runModal && <RunModal userId={userId} editing={runModal.editing} onClose={() => setRunModal(null)} onSaved={(isNew) => { setRunModal(null); if (isNew) incrementOil(); loadData() }} onError={() => toast('Failed to save', 'error')} />}
-      {trayModal && <RunTrayModal userId={userId} unit={unit} runId={trayModal.runId} trayTypes={trayTypes} editing={trayModal.editing} onClose={() => setTrayModal(null)} onSaved={() => { setTrayModal(null); loadData() }} onError={() => toast('Failed to save', 'error')} />}
-      {bagModal && <BagModal userId={userId} unit={unit} runTrayId={bagModal.runTrayId} bagSizes={bagSizes} editing={bagModal.editing} onClose={() => setBagModal(null)} onSaved={() => { setBagModal(null); loadData() }} onError={() => toast('Failed to save', 'error')} />}
-      {bagSizeModal && <BagSizeModal userId={userId} unit={unit} editing={bagSizeModal.editing} onClose={() => setBagSizeModal(null)} onSaved={() => { setBagSizeModal(null); loadData() }} onError={() => toast('Failed to save', 'error')} />}
-      {trayTypeModal && <TrayTypeModal userId={userId} unit={unit} editing={trayTypeModal.editing} onClose={() => setTrayTypeModal(null)} onSaved={() => { setTrayTypeModal(null); loadData() }} onError={() => toast('Failed to save', 'error')} />}
+      {trayModal && (
+        <TrayModal userId={userId} unit={unit} onUnitChange={changeUnit} trayTypes={trayTypes} editing={trayModal.editing}
+          onClose={() => setTrayModal(null)} onSaved={() => { setTrayModal(null); loadData() }}
+          onError={() => toast('Failed to save', 'error')} onTypesChanged={loadData} />
+      )}
+      {containerModal && (
+        <ContainerModal userId={userId} unit={unit} onUnitChange={changeUnit} containerTypes={containerTypes}
+          trays={trays} results={results} editing={containerModal.editing}
+          editingSourceIds={containerModal.editing ? sourcesOf(containerModal.editing.id) : []}
+          defaultTrayId={containerModal.trayId}
+          onClose={() => setContainerModal(null)} onSaved={() => { setContainerModal(null); loadData() }}
+          onError={() => toast('Failed to save', 'error')} onTypesChanged={loadData} />
+      )}
+      {runModal && (
+        <RunModal userId={userId} trays={trays} editing={runModal.editing}
+          onClose={() => setRunModal(null)}
+          onSaved={async isNew => { setRunModal(null); if (isNew) { await incrementOil(); toast(oilItem ? 'Run logged · oil counter +1' : 'Run logged ✓') } loadData() }}
+          onError={() => toast('Failed to save', 'error')} />
+      )}
+      {trayTypeModal && (
+        <TrayTypeModal userId={userId} unit={unit} onUnitChange={changeUnit} editing={trayTypeModal.editing}
+          onClose={() => setTrayTypeModal(null)} onSaved={() => { setTrayTypeModal(null); loadData() }} onError={() => toast('Failed to save', 'error')} />
+      )}
+      {containerTypeModal && (
+        <ContainerTypeModal userId={userId} unit={unit} onUnitChange={changeUnit} editing={containerTypeModal.editing}
+          onClose={() => setContainerTypeModal(null)} onSaved={() => { setContainerTypeModal(null); loadData() }} onError={() => toast('Failed to save', 'error')} />
+      )}
     </SectionCard>
   )
 }
 
-// ── Tare library ──────────────────────────────────────────────────────────────
-function LibrarySection({ unit, trayTypes, bagSizes, onAddTray, onEditTray, onDeleteTray, onAddBag, onEditBag, onDeleteBag }: {
-  unit: FdUnit; trayTypes: TrayType[]; bagSizes: BagSize[]
-  onAddTray: () => void; onEditTray: (t: TrayType) => void; onDeleteTray: (t: TrayType) => void
-  onAddBag: () => void; onEditBag: (b: BagSize) => void; onDeleteBag: (b: BagSize) => void
+// ── Setup (tray + container types) ────────────────────────────────────────────
+function SetupSection({ unit, trayTypes, containerTypes, onAddTrayType, onEditTrayType, onDeleteTrayType, onAddContainerType, onEditContainerType, onDeleteContainerType }: {
+  unit: FdUnit; trayTypes: TrayType[]; containerTypes: ContainerType[]
+  onAddTrayType: () => void; onEditTrayType: (t: TrayType) => void; onDeleteTrayType: (t: TrayType) => void
+  onAddContainerType: () => void; onEditContainerType: (c: ContainerType) => void; onDeleteContainerType: (c: ContainerType) => void
 }) {
   return (
     <div className="space-y-4">
-      <p className="text-white/50 text-sm">Save the empty weights you weigh against. These are just presets — picking one pre-fills a run, and the weight is snapshotted so later edits never change past runs.</p>
+      <p className="text-white/60 text-sm">Save the empty weights once. Every tray and container you log picks one of these, so you never type an empty weight again.</p>
       <div className="bg-white/5 border border-white/15 rounded-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-white/10 bg-white/5">
-          <span className="text-white font-semibold">🍽️ Trays</span>
-          <GlassButton size="sm" onClick={onAddTray}>+ Tray</GlassButton>
+        <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
+          <span className="text-white font-semibold">🍽️ Tray types</span>
+          <GlassButton size="sm" onClick={onAddTrayType}>+ Tray type</GlassButton>
         </div>
-        {trayTypes.length === 0 ? <p className="text-white/40 text-sm px-4 py-3">No trays yet.</p> : (
-          <div className="divide-y divide-white/5">
+        {trayTypes.length === 0 ? <p className="text-white/60 text-sm px-4 py-3">None yet — add each size of tray you use.</p> : (
+          <div className="divide-y divide-white/10">
             {trayTypes.map(t => (
               <div key={t.id} className="flex items-center gap-3 px-4 py-2.5">
-                <div className="flex-1 min-w-0"><p className="text-white text-sm font-medium truncate">{t.name}</p>
-                  <p className="text-white/50 text-xs">bare {fmtWeight(t.tare_grams, unit)}{t.lid_grams != null ? ` · lid ${fmtWeight(t.lid_grams, unit)}` : ' · no lid'}</p></div>
-                <button onClick={() => onEditTray(t)} className="text-white/40 hover:text-white/70 text-sm px-1" title="Edit">✎</button>
-                <button onClick={() => onDeleteTray(t)} className="text-white/30 hover:text-red-300 text-sm px-1" title="Delete">🗑</button>
+                <div className="flex-1 min-w-0">
+                  <p className="text-white text-sm font-medium truncate">{t.name}</p>
+                  <p className="text-white/60 text-xs">empty {fmtWeight(t.tare_grams, unit)} · {hasLid(t) ? `lid ${fmtWeight(t.lid_grams, unit)}` : 'no lid weight'}</p>
+                </div>
+                <button onClick={() => onEditTrayType(t)} className="text-white/50 hover:text-white text-sm px-1" title="Edit">✎</button>
+                <button onClick={() => onDeleteTrayType(t)} className="text-white/40 hover:text-red-300 text-sm px-1" title="Delete">🗑</button>
               </div>
             ))}
           </div>
         )}
       </div>
       <div className="bg-white/5 border border-white/15 rounded-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-white/10 bg-white/5">
-          <span className="text-white font-semibold">🧷 Mylar bag sizes</span>
-          <GlassButton size="sm" onClick={onAddBag}>+ Bag size</GlassButton>
+        <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
+          <span className="text-white font-semibold">🫙 Container types</span>
+          <GlassButton size="sm" onClick={onAddContainerType}>+ Container type</GlassButton>
         </div>
-        {bagSizes.length === 0 ? <p className="text-white/40 text-sm px-4 py-3">No bag sizes yet.</p> : (
-          <div className="divide-y divide-white/5">
-            {bagSizes.map(b => (
-              <div key={b.id} className="flex items-center gap-3 px-4 py-2.5">
-                <div className="flex-1 min-w-0"><p className="text-white text-sm font-medium truncate">{b.name}</p>
-                  <p className="text-white/50 text-xs">empty {fmtWeight(b.tare_grams, unit)}</p></div>
-                <button onClick={() => onEditBag(b)} className="text-white/40 hover:text-white/70 text-sm px-1" title="Edit">✎</button>
-                <button onClick={() => onDeleteBag(b)} className="text-white/30 hover:text-red-300 text-sm px-1" title="Delete">🗑</button>
+        {containerTypes.length === 0 ? <p className="text-white/60 text-sm px-4 py-3">None yet — add your Mylar bag sizes, jars, etc.</p> : (
+          <div className="divide-y divide-white/10">
+            {containerTypes.map(c => (
+              <div key={c.id} className="flex items-center gap-3 px-4 py-2.5">
+                <div className="flex-1 min-w-0">
+                  <p className="text-white text-sm font-medium truncate">{c.name}</p>
+                  <p className="text-white/60 text-xs">empty {fmtWeight(c.tare_grams, unit)}</p>
+                </div>
+                <button onClick={() => onEditContainerType(c)} className="text-white/50 hover:text-white text-sm px-1" title="Edit">✎</button>
+                <button onClick={() => onDeleteContainerType(c)} className="text-white/40 hover:text-red-300 text-sm px-1" title="Delete">🗑</button>
               </div>
             ))}
           </div>
@@ -300,181 +449,416 @@ function LibrarySection({ unit, trayTypes, bagSizes, onAddTray, onEditTray, onDe
   )
 }
 
-// ── Shared modal shell + weight input ─────────────────────────────────────────
-function Modal({ title, onClose, children, onSave, saving, canSave }: { title: string; onClose: () => void; children: React.ReactNode; onSave: () => void; saving: boolean; canSave: boolean }) {
+// ── Shared form pieces ────────────────────────────────────────────────────────
+function Modal({ title, unit, onUnitChange, onClose, onSave, saving, canSave, children, z = 'z-[60]' }: {
+  title: string; unit?: FdUnit; onUnitChange?: (u: FdUnit) => void; onClose: () => void
+  onSave: () => void; saving: boolean; canSave: boolean; children: ReactNode; z?: string
+}) {
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+    <div className={`fixed inset-0 ${z} flex items-end sm:items-center justify-center sm:p-4`}>
       <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
-      <div className="relative z-10 w-full max-w-md bg-white/10 backdrop-blur-2xl border border-white/20 rounded-3xl p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
-        <h3 className="text-xl font-bold text-white mb-4">{title}</h3>
-        {children}
-        <div className="flex gap-3 justify-end mt-5">
-          <GlassButton size="md" onClick={onClose}>Cancel</GlassButton>
-          <GlassButton size="md" variant="green" onClick={onSave} disabled={saving || !canSave}>{saving ? 'Saving…' : 'Save'}</GlassButton>
+      <div className="relative w-full sm:max-w-md max-h-[92vh] flex flex-col overflow-hidden bg-white/10 backdrop-blur-2xl border border-white/20 rounded-t-3xl sm:rounded-3xl shadow-2xl">
+        <div className="shrink-0 flex items-center justify-between gap-2 px-5 pt-5 pb-3">
+          <h3 className="text-lg font-bold text-white">{title}</h3>
+          {unit && onUnitChange && (
+            <PillToggle size="sm" value={unit} onChange={v => onUnitChange(v as FdUnit)} items={[{ value: 'g', label: 'g' }, { value: 'oz', label: 'oz' }]} />
+          )}
+        </div>
+        <div className="flex-1 min-h-0 overflow-y-auto px-5 pb-2 space-y-4">{children}</div>
+        <div className="shrink-0 flex gap-3 px-5 py-4 border-t border-white/10">
+          <GlassButton size="md" className="flex-1 justify-center" onClick={onClose}>Cancel</GlassButton>
+          <GlassButton size="md" variant="green" className="flex-1 justify-center" onClick={onSave} disabled={saving || !canSave}>{saving ? 'Saving…' : 'Save'}</GlassButton>
         </div>
       </div>
     </div>
   )
 }
 
-function WeightField({ label, unit, value, onChange, placeholder }: { label: string; unit: FdUnit; value: string; onChange: (v: string) => void; placeholder?: string }) {
+function Label({ children }: { children: ReactNode }) {
+  return <label className="block text-sm font-medium text-white/80 mb-1.5">{children}</label>
+}
+
+function TextInput({ value, onChange, placeholder, autoFocus }: { value: string; onChange: (v: string) => void; placeholder?: string; autoFocus?: boolean }) {
   return (
-    <div className="mb-3">
-      <label className="block text-sm text-white/70 mb-1">{label} <span className="text-white/40">({unit})</span></label>
-      <input type="number" inputMode="decimal" value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder}
-        className="w-full bg-white/10 border border-white/25 rounded-xl px-3 py-2 text-white placeholder-white/50 focus:outline-none focus:border-white/45" />
-    </div>
+    <input value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder} autoFocus={autoFocus}
+      className="w-full bg-white/10 border border-white/25 rounded-xl px-3 py-2.5 text-white placeholder-white/50 focus:outline-none focus:border-white/50" />
   )
 }
 
-function TextField({ label, value, onChange, placeholder, optional }: { label: string; value: string; onChange: (v: string) => void; placeholder?: string; optional?: boolean }) {
-  return (
-    <div className="mb-3">
-      <label className="block text-sm text-white/70 mb-1">{label}{optional && <span className="text-white/40"> (optional)</span>}</label>
-      <input value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder}
-        className="w-full bg-white/10 border border-white/25 rounded-xl px-3 py-2 text-white placeholder-white/50 focus:outline-none focus:border-white/45" />
-    </div>
-  )
-}
-
-// gram string helpers for modal fields (display selected unit, store grams)
-const gToField = (g: number | null | undefined, unit: FdUnit) => (g == null ? '' : String(Number(fromGrams(g, unit).toFixed(unit === 'oz' ? 3 : 1))))
-const fieldToG = (s: string, unit: FdUnit): number | null => (s.trim() === '' || isNaN(Number(s)) ? null : toGrams(Number(s), unit))
-
-// ── Run modal ─────────────────────────────────────────────────────────────────
-function RunModal({ userId, editing, onClose, onSaved, onError }: { userId: string; editing: Run | null; onClose: () => void; onSaved: (isNew: boolean) => void; onError: () => void }) {
-  const [runDate, setRunDate] = useState(editing?.run_date ?? new Date().toISOString().slice(0, 10))
-  const [label, setLabel] = useState(editing?.label ?? '')
-  const [notes, setNotes] = useState(editing?.notes ?? '')
-  const [saving, setSaving] = useState(false)
-  async function save() {
-    setSaving(true)
-    const payload = { user_id: userId, run_date: runDate, label: label.trim() || null, notes: notes.trim() || null }
-    const { error } = editing ? await supabase.from('freeze_dry_runs').update(payload).eq('id', editing.id).eq('user_id', userId) : await supabase.from('freeze_dry_runs').insert(payload)
-    setSaving(false); if (error) return onError(); onSaved(!editing)
+/** A weight box that remembers the exact grams typed, so flipping g ⇄ oz only
+ *  changes what's shown — 2500 g → 88.18 oz → 2500 g, never 2499.9. */
+type WeightField = { text: string; grams: number | null; onChange: (t: string) => void; reunit: (u: FdUnit) => void }
+function useWeightField(initialGrams: number | null | undefined, unit: FdUnit): WeightField {
+  const [text, setText] = useState(gramsToInput(initialGrams, unit))
+  const [grams, setGrams] = useState<number | null>(initialGrams ?? null)
+  return {
+    text, grams,
+    onChange: t => { setText(t); setGrams(inputToGrams(t, unit)) },
+    reunit: u => setText(gramsToInput(grams, u)),
   }
+}
+
+function WeightInput({ field, unit, placeholder }: { field: WeightField; unit: FdUnit; placeholder?: string }) {
   return (
-    <Modal title={editing ? 'Edit run' : 'New freeze-dry run'} onClose={onClose} onSave={save} saving={saving} canSave={!!runDate}>
-      <div className="mb-3"><label className="block text-sm text-white/70 mb-1">Date</label>
-        <input type="date" value={runDate} onChange={e => setRunDate(e.target.value)} className="w-full bg-white/10 border border-white/25 rounded-xl px-3 py-2 text-white [color-scheme:dark] focus:outline-none focus:border-white/45" /></div>
-      <TextField label="Label" value={label} onChange={setLabel} placeholder="e.g. Chili &amp; apples" optional />
-      <TextField label="Notes" value={notes} onChange={setNotes} optional />
-      {!editing && <p className="text-white/40 text-xs">Saving a new run adds 1 to the pump-oil-change counter.</p>}
-    </Modal>
+    <div className="flex">
+      <input type="number" inputMode="decimal" min={0} step="any" value={field.text} onChange={e => field.onChange(e.target.value)} placeholder={placeholder ?? '0'}
+        className="flex-1 min-w-0 bg-white/10 border border-white/25 rounded-l-xl px-3 py-2.5 text-white text-lg placeholder-white/40 focus:outline-none focus:border-white/50" />
+      <span className="flex items-center px-3 bg-white/15 border border-l-0 border-white/25 rounded-r-xl text-white/80 text-sm font-medium">{unit}</span>
+    </div>
   )
 }
 
-// ── Run-tray modal ──────────────────────────────────────────────────────────────
-function RunTrayModal({ userId, unit, runId, trayTypes, editing, onClose, onSaved, onError }: { userId: string; unit: FdUnit; runId: number; trayTypes: TrayType[]; editing: RunTray | null; onClose: () => void; onSaved: () => void; onError: () => void }) {
-  const [food, setFood] = useState(editing?.food_label ?? '')
-  const [trayName, setTrayName] = useState(editing?.tray_name ?? '')
-  const [bare, setBare] = useState(gToField(editing?.bare_tare_grams ?? null, unit))
-  const [lid, setLid] = useState(gToField(editing?.lid_tare_grams ?? null, unit))
-  const [pre, setPre] = useState(gToField(editing?.pre_grams ?? null, unit))
-  const [preLid, setPreLid] = useState(editing?.pre_with_lid ?? false)
-  const [post, setPost] = useState(gToField(editing?.post_grams ?? null, unit))
-  const [postLid, setPostLid] = useState(editing?.post_with_lid ?? false)
+function LidSwitch({ value, onChange, available, hint }: { value: boolean; onChange: (v: boolean) => void; available: boolean; hint?: boolean }) {
+  const base = 'flex-1 py-2 rounded-lg text-sm font-medium border transition-all'
+  const on = 'bg-indigo-500/40 border-indigo-400/60 text-white'
+  const off = 'bg-white/5 border-white/20 text-white/70 hover:bg-white/10'
+  return (
+    <div>
+      <div className="flex gap-2">
+        <button type="button" onClick={() => onChange(false)} className={`${base} ${!value ? on : off}`}>No lid</button>
+        <button type="button" disabled={!available} onClick={() => available && onChange(true)}
+          className={`${base} ${value ? on : off} disabled:opacity-40 disabled:cursor-not-allowed`}>With lid</button>
+      </div>
+      {hint && !available && <p className="text-white/50 text-xs mt-1">“With lid” needs a lid weight on this tray type (edit it in ⚙️ Setup).</p>}
+    </div>
+  )
+}
+
+function Result({ children }: { children: ReactNode }) {
+  return <div className="bg-white/10 border border-white/15 rounded-xl px-3 py-2 text-sm text-white">{children}</div>
+}
+
+// ── Tray modal ────────────────────────────────────────────────────────────────
+function TrayModal({ userId, unit, onUnitChange, trayTypes, editing, onClose, onSaved, onError, onTypesChanged }: {
+  userId: string; unit: FdUnit; onUnitChange: (u: FdUnit) => void; trayTypes: TrayType[]; editing: TrayEntry | null
+  onClose: () => void; onSaved: () => void; onError: () => void; onTypesChanged: () => void
+}) {
+  const [formUnit, setFormUnit] = useState<FdUnit>(unit)
+  const [extraTypes, setExtraTypes] = useState<TrayType[]>([])
+  const types = [...trayTypes, ...extraTypes.filter(x => !trayTypes.some(t => t.id === x.id))]
+  const [name, setName] = useState(editing?.name ?? '')
+  const [typeId, setTypeId] = useState<number | null>(editing?.tray_type_id ?? (trayTypes.length === 1 ? trayTypes[0].id : null))
+  const inW = useWeightField(editing?.in_grams, formUnit)
+  const [inLidPick, setInLid] = useState(editing?.in_with_lid ?? false)
+  const outW = useWeightField(editing?.out_grams, formUnit)
+  const [outLidPick, setOutLid] = useState(editing?.out_with_lid ?? false)
+  const [newTypeOpen, setNewTypeOpen] = useState(false)
   const [saving, setSaving] = useState(false)
 
-  function pickTray(t: TrayType) { setTrayName(t.name); setBare(gToField(t.tare_grams, unit)); setLid(gToField(t.lid_grams, unit)) }
+  const type = types.find(t => t.id === typeId) ?? null
+  const lidAvailable = hasLid(type)
+  // "With lid" only counts when the chosen tray type actually has a lid weight
+  const inLid = lidAvailable && inLidPick
+  const outLid = lidAvailable && outLidPick
+
+  function switchUnit(u: FdUnit) {
+    inW.reunit(u)
+    outW.reunit(u)
+    setFormUnit(u)
+    onUnitChange(u)
+  }
+
+  const inG = inW.grams
+  const outG = outW.grams
+  const res = computeTrayEntry(type, { in_grams: inG, in_with_lid: inLid, out_grams: outG, out_with_lid: outLid })
+  const canSave = !!name.trim() && !!type && inG != null
 
   async function save() {
     setSaving(true)
-    const payload: any = {
-      user_id: userId, run_id: runId, food_label: food.trim() || null, tray_name: trayName.trim() || null,
-      bare_tare_grams: fieldToG(bare, unit) ?? 0, lid_tare_grams: fieldToG(lid, unit),
-      pre_grams: fieldToG(pre, unit), pre_with_lid: preLid, post_grams: fieldToG(post, unit), post_with_lid: postLid,
+    const payload = { user_id: userId, name: name.trim(), tray_type_id: typeId, in_grams: inG, in_with_lid: inLid, out_grams: outG, out_with_lid: outLid }
+    const { error } = editing
+      ? await supabase.from('freeze_dry_tray_entries').update(payload).eq('id', editing.id).eq('user_id', userId)
+      : await supabase.from('freeze_dry_tray_entries').insert(payload)
+    setSaving(false)
+    if (error) return onError()
+    onSaved()
+  }
+
+  return (
+    <>
+      <Modal title={editing ? 'Edit tray' : 'Add tray'} unit={formUnit} onUnitChange={switchUnit} onClose={onClose} onSave={save} saving={saving} canSave={canSave}>
+        <div>
+          <Label>Tray name</Label>
+          <TextInput value={name} onChange={setName} placeholder="e.g. Beef chili" autoFocus={!editing} />
+        </div>
+
+        <div>
+          <Label>Tray type</Label>
+          <div className="flex flex-wrap gap-2">
+            {types.map(t => (
+              <button key={t.id} type="button" onClick={() => setTypeId(t.id)}
+                className={`px-3 py-2 rounded-xl text-sm border transition-all ${typeId === t.id ? 'bg-indigo-500/40 border-indigo-400/60 text-white' : 'bg-white/5 border-white/20 text-white/80 hover:bg-white/10'}`}>
+                {t.name}
+              </button>
+            ))}
+            <button type="button" onClick={() => setNewTypeOpen(true)} className="px-3 py-2 rounded-xl text-sm border border-dashed border-white/30 text-white/70 hover:text-white">+ New type</button>
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <Label>Weight going in</Label>
+          <WeightInput field={inW} unit={formUnit} />
+          <LidSwitch value={inLid} onChange={setInLid} available={lidAvailable} hint={!!type} />
+          {res.foodIn != null && <Result>Food in: <b>{fmtWeight(res.foodIn, formUnit)}</b></Result>}
+        </div>
+
+        <div className="space-y-2">
+          <Label>Weight coming out <span className="text-white/50 font-normal">(after freeze drying — fill in later)</span></Label>
+          <WeightInput field={outW} unit={formUnit} placeholder="—" />
+          <LidSwitch value={outLid} onChange={setOutLid} available={lidAvailable} />
+          {res.foodOut != null && (
+            <Result>
+              Food out: <b>{fmtWeight(res.foodOut, formUnit)}</b>
+              {res.water != null && <> · 💧 water removed <b>{fmtWeight(res.water, formUnit)}</b>{res.waterPct != null ? ` (${Math.round(res.waterPct * 100)}%)` : ''}</>}
+            </Result>
+          )}
+        </div>
+      </Modal>
+
+      {newTypeOpen && (
+        <TrayTypeModal userId={userId} unit={formUnit} onUnitChange={switchUnit} editing={null} z="z-[70]"
+          onClose={() => setNewTypeOpen(false)}
+          onSaved={row => { setNewTypeOpen(false); if (row) { setExtraTypes(x => [...x, row]); setTypeId(row.id) } onTypesChanged() }}
+          onError={onError} />
+      )}
+    </>
+  )
+}
+
+// ── Container modal ───────────────────────────────────────────────────────────
+function ContainerModal({ userId, unit, onUnitChange, containerTypes, trays, results, editing, editingSourceIds, defaultTrayId, onClose, onSaved, onError, onTypesChanged }: {
+  userId: string; unit: FdUnit; onUnitChange: (u: FdUnit) => void; containerTypes: ContainerType[]
+  trays: TrayEntry[]; results: Map<number, TrayEntryResult>; editing: Container | null; editingSourceIds: number[]; defaultTrayId: number | null
+  onClose: () => void; onSaved: () => void; onError: () => void; onTypesChanged: () => void
+}) {
+  const [formUnit, setFormUnit] = useState<FdUnit>(unit)
+  const [extraTypes, setExtraTypes] = useState<ContainerType[]>([])
+  const types = [...containerTypes, ...extraTypes.filter(x => !containerTypes.some(c => c.id === x.id))]
+  const [typeId, setTypeId] = useState<number | null>(editing?.container_type_id ?? (containerTypes.length === 1 ? containerTypes[0].id : null))
+  const [name, setName] = useState(editing?.name ?? '')
+  const [selected, setSelected] = useState<Set<number>>(new Set(editing ? editingSourceIds : defaultTrayId != null ? [defaultTrayId] : []))
+  const grossW = useWeightField(editing?.gross_grams, formUnit)
+  const [newTypeOpen, setNewTypeOpen] = useState(false)
+  const [saving, setSaving] = useState(false)
+
+  const type = types.find(c => c.id === typeId) ?? null
+  function switchUnit(u: FdUnit) { grossW.reunit(u); setFormUnit(u); onUnitChange(u) }
+  function toggleTray(id: number) {
+    setSelected(prev => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n })
+  }
+
+  const grossG = grossW.grams
+  const srcResults = [...selected].map(id => results.get(id)).filter((x): x is TrayEntryResult => !!x)
+  const res = type ? computeContainer(grossG, type.tare_grams, srcResults) : null
+  const canSave = !!type && grossG != null && selected.size > 0
+
+  // Selected trays first, then the rest (newest first)
+  const trayList = [...trays].sort((a, b) => Number(selected.has(b.id)) - Number(selected.has(a.id)) || b.created_at.localeCompare(a.created_at))
+
+  async function save() {
+    setSaving(true)
+    const payload = { user_id: userId, name: name.trim() || null, container_type_id: typeId, gross_grams: grossG }
+    let containerId = editing?.id ?? null
+    if (editing) {
+      const { error } = await supabase.from('freeze_dry_containers').update(payload).eq('id', editing.id).eq('user_id', userId)
+      if (error) { setSaving(false); return onError() }
+      await supabase.from('freeze_dry_container_sources').delete().eq('container_id', editing.id).eq('user_id', userId)
+    } else {
+      const { data, error } = await supabase.from('freeze_dry_containers').insert(payload).select().single()
+      if (error || !data) { setSaving(false); return onError() }
+      containerId = data.id
     }
-    const { error } = editing ? await supabase.from('freeze_dry_run_trays').update(payload).eq('id', editing.id).eq('user_id', userId) : await supabase.from('freeze_dry_run_trays').insert(payload)
-    setSaving(false); if (error) return onError(); onSaved()
+    const { error: sErr } = await supabase.from('freeze_dry_container_sources').insert(
+      [...selected].map(trayId => ({ container_id: containerId, tray_entry_id: trayId, user_id: userId })))
+    setSaving(false)
+    if (sErr) return onError()
+    onSaved()
   }
+
   return (
-    <Modal title={editing ? 'Edit tray' : 'Add tray'} onClose={onClose} onSave={save} saving={saving} canSave={true}>
-      <TextField label="Food" value={food} onChange={setFood} placeholder="e.g. Beef chili" optional />
-      {trayTypes.length > 0 && (
-        <div className="mb-3"><label className="block text-sm text-white/70 mb-1">Tray preset</label>
-          <div className="flex flex-wrap gap-1.5">
-            {trayTypes.map(t => <button key={t.id} type="button" onClick={() => pickTray(t)} className={`text-xs px-2.5 py-1 rounded-lg border transition-all ${trayName === t.name ? 'bg-indigo-500/40 border-indigo-400/60 text-white' : 'bg-white/8 border-white/20 text-white/70 hover:bg-white/15'}`}>{t.name}</button>)}
-          </div></div>
+    <>
+      <Modal title={editing ? 'Edit bag / jar' : 'Add bag / jar'} unit={formUnit} onUnitChange={switchUnit} onClose={onClose} onSave={save} saving={saving} canSave={canSave}>
+        <div>
+          <Label>Container type</Label>
+          <div className="flex flex-wrap gap-2">
+            {types.map(c => (
+              <button key={c.id} type="button" onClick={() => setTypeId(c.id)}
+                className={`px-3 py-2 rounded-xl text-sm border transition-all ${typeId === c.id ? 'bg-indigo-500/40 border-indigo-400/60 text-white' : 'bg-white/5 border-white/20 text-white/80 hover:bg-white/10'}`}>
+                {c.name}
+              </button>
+            ))}
+            <button type="button" onClick={() => setNewTypeOpen(true)} className="px-3 py-2 rounded-xl text-sm border border-dashed border-white/30 text-white/70 hover:text-white">+ New type</button>
+          </div>
+        </div>
+
+        <div>
+          <Label>Food from <span className="text-white/50 font-normal">(tap every tray that went in)</span></Label>
+          <div className="flex flex-wrap gap-2 max-h-40 overflow-y-auto">
+            {trayList.map(t => (
+              <button key={t.id} type="button" onClick={() => toggleTray(t.id)}
+                className={`px-3 py-2 rounded-xl text-sm border transition-all ${selected.has(t.id) ? 'bg-emerald-500/30 border-emerald-400/60 text-white' : 'bg-white/5 border-white/20 text-white/80 hover:bg-white/10'}`}>
+                {selected.has(t.id) ? '✓ ' : ''}{t.name}{t.out_grams == null ? ' ⏳' : ''}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <Label>Filled weight</Label>
+          <WeightInput field={grossW} unit={formUnit} />
+          {res && res.food != null && (
+            <Result>
+              Food: <b>{fmtWeight(res.food, formUnit)}</b>
+              {res.waterToAdd != null
+                ? <> · <span className="text-emerald-300 font-semibold">add {fmtWater(res.waterToAdd, formUnit)} water</span></>
+                : <span className="text-amber-300"> · weigh the tray out to get the water amount</span>}
+              {res.waterToAdd != null && res.pendingSources > 0 &&
+                <span className="block text-amber-300 text-xs mt-0.5">Partial — {res.pendingSources} selected tray{res.pendingSources > 1 ? 's' : ''} not weighed out yet</span>}
+            </Result>
+          )}
+        </div>
+
+        <div>
+          <Label>Name <span className="text-white/50 font-normal">(optional)</span></Label>
+          <TextInput value={name} onChange={setName} placeholder="e.g. Meal 1" />
+        </div>
+      </Modal>
+
+      {newTypeOpen && (
+        <ContainerTypeModal userId={userId} unit={formUnit} onUnitChange={switchUnit} editing={null} z="z-[70]"
+          onClose={() => setNewTypeOpen(false)}
+          onSaved={row => { setNewTypeOpen(false); if (row) { setExtraTypes(x => [...x, row]); setTypeId(row.id) } onTypesChanged() }}
+          onError={onError} />
       )}
-      <div className="grid grid-cols-2 gap-2">
-        <WeightField label="Tray tare (bare)" unit={unit} value={bare} onChange={setBare} placeholder="0" />
-        <WeightField label="Lid weight" unit={unit} value={lid} onChange={setLid} placeholder="— none" />
-      </div>
-      <div className="border-t border-white/10 pt-3 mt-1">
-        <WeightField label="Weight going IN (wet, gross)" unit={unit} value={pre} onChange={setPre} />
-        <label className="flex items-center gap-2 text-sm text-white/70 mb-3 -mt-1"><input type="checkbox" checked={preLid} onChange={e => setPreLid(e.target.checked)} /> weighed with lid on</label>
-        <WeightField label="Weight coming OUT (dry, gross)" unit={unit} value={post} onChange={setPost} placeholder="— leave blank until done" />
-        <label className="flex items-center gap-2 text-sm text-white/70 -mt-1"><input type="checkbox" checked={postLid} onChange={e => setPostLid(e.target.checked)} /> weighed with lid on</label>
-      </div>
-    </Modal>
+    </>
   )
 }
 
-// ── Bag modal ──────────────────────────────────────────────────────────────────
-function BagModal({ userId, unit, runTrayId, bagSizes, editing, onClose, onSaved, onError }: { userId: string; unit: FdUnit; runTrayId: number; bagSizes: BagSize[]; editing: Bag | null; onClose: () => void; onSaved: () => void; onError: () => void }) {
-  const [bagName, setBagName] = useState(editing?.bag_name ?? '')
-  const [tare, setTare] = useState(gToField(editing?.bag_tare_grams ?? null, unit))
-  const [gross, setGross] = useState(gToField(editing?.gross_grams ?? null, unit))
+// ── Run modal ────────────────────────────────────────────────────────────────
+function RunModal({ userId, trays, editing, onClose, onSaved, onError }: {
+  userId: string; trays: TrayEntry[]; editing: Run | null
+  onClose: () => void; onSaved: (isNew: boolean) => void; onError: () => void
+}) {
+  const eligible = trays.filter(t => t.run_id == null || (editing && t.run_id === editing.id))
+  const [date, setDate] = useState(editing?.run_date ?? todayISO())
   const [label, setLabel] = useState(editing?.label ?? '')
+  const [selected, setSelected] = useState<Set<number>>(new Set(
+    editing ? trays.filter(t => t.run_id === editing.id).map(t => t.id)
+            : trays.filter(t => t.run_id == null && t.out_grams == null).map(t => t.id)))
   const [saving, setSaving] = useState(false)
-  function pickBag(b: BagSize) { setBagName(b.name); setTare(gToField(b.tare_grams, unit)) }
+
+  function toggle(id: number) {
+    setSelected(prev => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n })
+  }
+
   async function save() {
     setSaving(true)
-    const payload: any = { user_id: userId, run_tray_id: runTrayId, bag_name: bagName.trim() || null, bag_tare_grams: fieldToG(tare, unit) ?? 0, gross_grams: fieldToG(gross, unit), label: label.trim() || null }
-    const { error } = editing ? await supabase.from('freeze_dry_bags').update(payload).eq('id', editing.id).eq('user_id', userId) : await supabase.from('freeze_dry_bags').insert(payload)
-    setSaving(false); if (error) return onError(); onSaved()
+    let runId = editing?.id ?? null
+    if (editing) {
+      const { error } = await supabase.from('freeze_dry_runs').update({ run_date: date, label: label.trim() || null }).eq('id', editing.id).eq('user_id', userId)
+      if (error) { setSaving(false); return onError() }
+    } else {
+      const { data, error } = await supabase.from('freeze_dry_runs').insert({ user_id: userId, run_date: date, label: label.trim() || null }).select().single()
+      if (error || !data) { setSaving(false); return onError() }
+      runId = data.id
+    }
+    const ids = [...selected]
+    if (ids.length) await supabase.from('freeze_dry_tray_entries').update({ run_id: runId }).in('id', ids).eq('user_id', userId)
+    let clear = supabase.from('freeze_dry_tray_entries').update({ run_id: null }).eq('run_id', runId as number).eq('user_id', userId)
+    if (ids.length) clear = clear.not('id', 'in', `(${ids.join(',')})`)
+    await clear
+    setSaving(false)
+    onSaved(!editing)
   }
+
   return (
-    <Modal title={editing ? 'Edit bag' : 'Add Mylar bag'} onClose={onClose} onSave={save} saving={saving} canSave={true}>
-      {bagSizes.length > 0 && (
-        <div className="mb-3"><label className="block text-sm text-white/70 mb-1">Bag preset</label>
-          <div className="flex flex-wrap gap-1.5">
-            {bagSizes.map(b => <button key={b.id} type="button" onClick={() => pickBag(b)} className={`text-xs px-2.5 py-1 rounded-lg border transition-all ${bagName === b.name ? 'bg-indigo-500/40 border-indigo-400/60 text-white' : 'bg-white/8 border-white/20 text-white/70 hover:bg-white/15'}`}>{b.name}</button>)}
-          </div></div>
-      )}
-      <WeightField label="Empty bag tare" unit={unit} value={tare} onChange={setTare} placeholder="0" />
-      <WeightField label="Filled bag weight (gross)" unit={unit} value={gross} onChange={setGross} />
-      <TextField label="Label" value={label} onChange={setLabel} placeholder="e.g. Chili — meal 1" optional />
+    <Modal title={editing ? 'Edit run' : 'Log a freeze-dry run'} onClose={onClose} onSave={save} saving={saving} canSave={!!date}>
+      <div>
+        <Label>Date</Label>
+        <input type="date" value={date} onChange={e => setDate(e.target.value)}
+          className="w-full bg-white/10 border border-white/25 rounded-xl px-3 py-2.5 text-white [color-scheme:dark] focus:outline-none focus:border-white/50" />
+      </div>
+      <div>
+        <Label>Trays in this run <span className="text-white/50 font-normal">(optional)</span></Label>
+        {eligible.length === 0 ? <p className="text-white/60 text-sm">No unassigned trays.</p> : (
+          <div className="flex flex-wrap gap-2">
+            {eligible.map(t => (
+              <button key={t.id} type="button" onClick={() => toggle(t.id)}
+                className={`px-3 py-2 rounded-xl text-sm border transition-all ${selected.has(t.id) ? 'bg-emerald-500/30 border-emerald-400/60 text-white' : 'bg-white/5 border-white/20 text-white/80 hover:bg-white/10'}`}>
+                {selected.has(t.id) ? '✓ ' : ''}{t.name}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      <div>
+        <Label>Note <span className="text-white/50 font-normal">(optional)</span></Label>
+        <TextInput value={label} onChange={setLabel} placeholder="e.g. Chili & apples" />
+      </div>
+      {!editing && <p className="text-white/50 text-xs">Logging a run adds 1 to the pump-oil counter.</p>}
     </Modal>
   )
 }
 
-// ── Library modals ──────────────────────────────────────────────────────────────
-function TrayTypeModal({ userId, unit, editing, onClose, onSaved, onError }: { userId: string; unit: FdUnit; editing: TrayType | null; onClose: () => void; onSaved: () => void; onError: () => void }) {
+// ── Type modals ──────────────────────────────────────────────────────────────
+function TrayTypeModal({ userId, unit, onUnitChange, editing, onClose, onSaved, onError, z }: {
+  userId: string; unit: FdUnit; onUnitChange: (u: FdUnit) => void; editing: TrayType | null
+  onClose: () => void; onSaved: (row: TrayType | null) => void; onError: () => void; z?: string
+}) {
+  const [formUnit, setFormUnit] = useState<FdUnit>(unit)
   const [name, setName] = useState(editing?.name ?? '')
-  const [tare, setTare] = useState(gToField(editing?.tare_grams ?? null, unit))
-  const [lid, setLid] = useState(gToField(editing?.lid_grams ?? null, unit))
+  const tareW = useWeightField(editing?.tare_grams, formUnit)
+  const lidW = useWeightField(editing?.lid_grams, formUnit)
   const [saving, setSaving] = useState(false)
+  function switchUnit(u: FdUnit) { tareW.reunit(u); lidW.reunit(u); setFormUnit(u); onUnitChange(u) }
+  const tareG = tareW.grams
+
   async function save() {
     setSaving(true)
-    const payload = { user_id: userId, name: name.trim(), tare_grams: fieldToG(tare, unit) ?? 0, lid_grams: fieldToG(lid, unit) }
-    const { error } = editing ? await supabase.from('freeze_dry_trays').update(payload).eq('id', editing.id).eq('user_id', userId) : await supabase.from('freeze_dry_trays').insert(payload)
-    setSaving(false); if (error) return onError(); onSaved()
+    const payload = { user_id: userId, name: name.trim(), tare_grams: tareG, lid_grams: lidW.grams }
+    const { data, error } = editing
+      ? await supabase.from('freeze_dry_trays').update(payload).eq('id', editing.id).eq('user_id', userId).select().single()
+      : await supabase.from('freeze_dry_trays').insert(payload).select().single()
+    setSaving(false)
+    if (error) return onError()
+    onSaved((data as TrayType) ?? null)
   }
+
   return (
-    <Modal title={editing ? 'Edit tray' : 'Add tray'} onClose={onClose} onSave={save} saving={saving} canSave={!!name.trim() && tare.trim() !== ''}>
-      <TextField label="Name" value={name} onChange={setName} placeholder="e.g. Large tray" />
-      <WeightField label="Bare tray weight" unit={unit} value={tare} onChange={setTare} />
-      <WeightField label="Lid weight" unit={unit} value={lid} onChange={setLid} placeholder="— leave blank if no lid" />
+    <Modal title={editing ? 'Edit tray type' : 'New tray type'} unit={formUnit} onUnitChange={switchUnit} onClose={onClose} onSave={save} saving={saving} canSave={!!name.trim() && tareG != null} z={z}>
+      <div><Label>Name</Label><TextInput value={name} onChange={setName} placeholder="e.g. Large tray" autoFocus /></div>
+      <div><Label>Empty tray weight</Label><WeightInput field={tareW} unit={formUnit} /></div>
+      <div><Label>Lid weight <span className="text-white/50 font-normal">(optional — needed to weigh with the lid on)</span></Label><WeightInput field={lidW} unit={formUnit} placeholder="—" /></div>
     </Modal>
   )
 }
 
-function BagSizeModal({ userId, unit, editing, onClose, onSaved, onError }: { userId: string; unit: FdUnit; editing: BagSize | null; onClose: () => void; onSaved: () => void; onError: () => void }) {
+function ContainerTypeModal({ userId, unit, onUnitChange, editing, onClose, onSaved, onError, z }: {
+  userId: string; unit: FdUnit; onUnitChange: (u: FdUnit) => void; editing: ContainerType | null
+  onClose: () => void; onSaved: (row: ContainerType | null) => void; onError: () => void; z?: string
+}) {
+  const [formUnit, setFormUnit] = useState<FdUnit>(unit)
   const [name, setName] = useState(editing?.name ?? '')
-  const [tare, setTare] = useState(gToField(editing?.tare_grams ?? null, unit))
+  const tareW = useWeightField(editing?.tare_grams, formUnit)
   const [saving, setSaving] = useState(false)
+  function switchUnit(u: FdUnit) { tareW.reunit(u); setFormUnit(u); onUnitChange(u) }
+  const tareG = tareW.grams
+
   async function save() {
     setSaving(true)
-    const payload = { user_id: userId, name: name.trim(), tare_grams: fieldToG(tare, unit) ?? 0 }
-    const { error } = editing ? await supabase.from('freeze_dry_bag_sizes').update(payload).eq('id', editing.id).eq('user_id', userId) : await supabase.from('freeze_dry_bag_sizes').insert(payload)
-    setSaving(false); if (error) return onError(); onSaved()
+    const payload = { user_id: userId, name: name.trim(), tare_grams: tareG }
+    const { data, error } = editing
+      ? await supabase.from('freeze_dry_bag_sizes').update(payload).eq('id', editing.id).eq('user_id', userId).select().single()
+      : await supabase.from('freeze_dry_bag_sizes').insert(payload).select().single()
+    setSaving(false)
+    if (error) return onError()
+    onSaved((data as ContainerType) ?? null)
   }
+
   return (
-    <Modal title={editing ? 'Edit bag size' : 'Add Mylar bag size'} onClose={onClose} onSave={save} saving={saving} canSave={!!name.trim() && tare.trim() !== ''}>
-      <TextField label="Name" value={name} onChange={setName} placeholder="e.g. Quart Mylar" />
-      <WeightField label="Empty weight" unit={unit} value={tare} onChange={setTare} />
+    <Modal title={editing ? 'Edit container type' : 'New container type'} unit={formUnit} onUnitChange={switchUnit} onClose={onClose} onSave={save} saving={saving} canSave={!!name.trim() && tareG != null} z={z}>
+      <div><Label>Name</Label><TextInput value={name} onChange={setName} placeholder="e.g. Quart Mylar, Pint jar" autoFocus /></div>
+      <div><Label>Empty weight <span className="text-white/50 font-normal">(as you weigh it — include the lid for jars)</span></Label><WeightInput field={tareW} unit={formUnit} /></div>
     </Modal>
   )
 }

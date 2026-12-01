@@ -1,8 +1,14 @@
 /**
- * Freeze-drying math + unit conversions. All weights are stored and computed in
- * GRAMS; the UI picks a display unit and these helpers convert. "Water removed"
- * from a tray (wet − dry) is split across its bags in proportion to each bag's
- * dried-food weight, giving the water to add back per bag when rehydrating.
+ * Freeze-drying math + unit helpers (tray-based model). All weights are stored
+ * in GRAMS; the UI picks the entry/display unit (g or oz).
+ *
+ * Tray:      food in  = weight in  − tray tare (+ lid, if weighed with the lid)
+ *            food out = weight out − tray tare (+ lid, if weighed with the lid)
+ *            water removed = food in − food out
+ * Container: food = filled weight − container tare
+ *            water to add = food × (Σ water removed ÷ Σ food out) over the tray(s)
+ *            it was filled from. Exact when whole trays are combined; a close
+ *            estimate when trays are split and mixed.
  */
 
 export type FdUnit = 'g' | 'oz'
@@ -17,7 +23,23 @@ export function fromGrams(grams: number, unit: FdUnit): number {
   return unit === 'oz' ? grams / GRAMS_PER_OZ : grams
 }
 
-/** Format a stored gram weight in the chosen unit, e.g. "142 g" or "5.01 oz". */
+/** Input text (in `unit`) → grams, or null if blank/invalid. */
+export function inputToGrams(text: string, unit: FdUnit): number | null {
+  const t = text.trim()
+  if (t === '') return null
+  const n = Number(t)
+  if (!Number.isFinite(n) || n < 0) return null
+  return toGrams(n, unit)
+}
+
+/** Grams → input text in `unit`. (Forms keep the exact grams separately, so
+ *  flipping g ⇄ oz only changes what's displayed — it never drifts.) */
+export function gramsToInput(grams: number | null | undefined, unit: FdUnit): string {
+  if (grams == null || !Number.isFinite(grams)) return ''
+  return String(Number(fromGrams(grams, unit).toFixed(unit === 'oz' ? 2 : 1)))
+}
+
+/** e.g. "142 g" or "5.01 oz" */
 export function fmtWeight(grams: number | null | undefined, unit: FdUnit): string {
   if (grams == null || Number.isNaN(grams)) return '—'
   const v = fromGrams(grams, unit)
@@ -29,76 +51,70 @@ function roundCups(cups: number): string {
   if (eighths <= 0) return ''
   const whole = Math.floor(eighths / 8)
   const rem = eighths % 8
-  const fracMap: Record<number, string> = { 0: '', 1: '⅛', 2: '¼', 3: '⅜', 4: '½', 5: '⅝', 6: '¾', 7: '⅞' }
-  const frac = fracMap[rem]
-  const txt = whole > 0 ? `${whole}${frac ? ' ' + frac : ''}` : frac
+  const frac: Record<number, string> = { 0: '', 1: '⅛', 2: '¼', 3: '⅜', 4: '½', 5: '⅝', 6: '¾', 7: '⅞' }
+  const txt = whole > 0 ? `${whole}${frac[rem] ? ' ' + frac[rem] : ''}` : frac[rem]
   return `${txt} cup${eighths > 8 ? 's' : ''}`
 }
 
-/** Water amount in the chosen unit plus a cups approximation, e.g. "236 g (≈ 1 cup)". */
+/** Water amount plus a cups approximation, e.g. "236 g (≈ 1 cup)". */
 export function fmtWater(grams: number | null | undefined, unit: FdUnit): string {
-  if (grams == null || Number.isNaN(grams) || grams <= 0) return fmtWeight(Math.max(0, grams || 0), unit)
-  const main = fmtWeight(grams, unit)
+  if (grams == null || Number.isNaN(grams)) return '—'
+  if (grams <= 0) return fmtWeight(0, unit)
   const cups = grams / GRAMS_PER_CUP_WATER
-  const cupStr = cups >= 0.1 ? ` (≈ ${roundCups(cups)})` : ''
-  return `${main}${cupStr}`
+  return `${fmtWeight(grams, unit)}${cups >= 0.1 ? ` (≈ ${roundCups(cups)})` : ''}`
 }
 
-/** Tare to subtract for a tray weighing, accounting for whether the lid was on. */
-export function trayTareGrams(bareTare: number, lidTare: number | null | undefined, withLid: boolean): number {
-  return bareTare + (withLid ? (lidTare ?? 0) : 0)
+// ── Trays ──────────────────────────────────────────────────────────────────
+export interface TrayTypeWeights { tare_grams: number; lid_grams: number | null }
+
+export function trayTare(type: TrayTypeWeights, withLid: boolean): number {
+  return type.tare_grams + (withLid ? (type.lid_grams ?? 0) : 0)
 }
 
-export interface TrayWeights {
-  bare_tare_grams: number
-  lid_tare_grams?: number | null
-  pre_grams?: number | null
-  pre_with_lid?: boolean
-  post_grams?: number | null
-  post_with_lid?: boolean
+export interface TrayEntryWeights {
+  in_grams: number | null
+  in_with_lid: boolean
+  out_grams: number | null
+  out_with_lid: boolean
 }
 
-export interface TrayResult {
-  wet: number | null   // wet food (grams)
-  dry: number | null   // dry food (grams)
-  water: number | null // water removed (grams)
+export interface TrayEntryResult {
+  foodIn: number | null   // food going in (wet), grams
+  foodOut: number | null  // food coming out (dry), grams
+  water: number | null    // water removed, grams
+  waterPct: number | null // water removed ÷ food in (0..1)
 }
 
-export function computeTray(t: TrayWeights): TrayResult {
-  const wet = t.pre_grams != null ? t.pre_grams - trayTareGrams(t.bare_tare_grams, t.lid_tare_grams, !!t.pre_with_lid) : null
-  const dry = t.post_grams != null ? t.post_grams - trayTareGrams(t.bare_tare_grams, t.lid_tare_grams, !!t.post_with_lid) : null
-  const water = wet != null && dry != null ? Math.max(0, wet - dry) : null
-  return { wet, dry, water }
+export function computeTrayEntry(type: TrayTypeWeights | null | undefined, e: TrayEntryWeights): TrayEntryResult {
+  if (!type) return { foodIn: null, foodOut: null, water: null, waterPct: null }
+  const foodIn = e.in_grams != null ? Math.max(0, e.in_grams - trayTare(type, e.in_with_lid)) : null
+  const foodOut = e.out_grams != null ? Math.max(0, e.out_grams - trayTare(type, e.out_with_lid)) : null
+  const water = foodIn != null && foodOut != null ? Math.max(0, foodIn - foodOut) : null
+  const waterPct = water != null && foodIn != null && foodIn > 0 ? water / foodIn : null
+  return { foodIn, foodOut, water, waterPct }
 }
 
-export interface BagWeights {
-  bag_tare_grams: number
-  gross_grams?: number | null
+// ── Containers ─────────────────────────────────────────────────────────────
+export interface ContainerResult {
+  food: number | null        // dry food in the container, grams
+  waterToAdd: number | null  // rehydration water, grams
+  pendingSources: number     // source trays not weighed out yet
 }
 
-/** Dry food in a bag (grams) = filled gross − bag tare. */
-export function bagDryGrams(b: BagWeights): number | null {
-  return b.gross_grams != null ? Math.max(0, b.gross_grams - b.bag_tare_grams) : null
-}
-
-export interface BagResult {
-  dry: number | null       // dry food in this bag (grams)
-  waterToAdd: number | null // rehydration water for this bag (grams)
-}
-
-/**
- * Compute per-bag dry weight + rehydration water. `trayWater` is the tray's total
- * removed water; it's split across bags proportional to each bag's dry weight.
- */
-export function computeBags(bags: BagWeights[], trayWater: number | null): BagResult[] {
-  const drys = bags.map(bagDryGrams)
-  const totalDry = drys.reduce<number>((s, d) => s + (d ?? 0), 0)
-  return bags.map((_b, i) => {
-    const dry = drys[i]
-    let waterToAdd: number | null = null
-    if (dry != null && trayWater != null && totalDry > 0) {
-      waterToAdd = trayWater * (dry / totalDry)
+export function computeContainer(grossGrams: number | null, tareGrams: number, sources: TrayEntryResult[]): ContainerResult {
+  const food = grossGrams != null ? Math.max(0, grossGrams - tareGrams) : null
+  let water = 0
+  let dry = 0
+  let pending = 0
+  for (const s of sources) {
+    if (s.water != null && s.foodOut != null && s.foodOut > 0) {
+      water += s.water
+      dry += s.foodOut
+    } else {
+      pending++
     }
-    return { dry, waterToAdd }
-  })
+  }
+  const ratio = dry > 0 ? water / dry : null
+  const waterToAdd = food != null && ratio != null ? food * ratio : null
+  return { food, waterToAdd, pendingSources: pending }
 }

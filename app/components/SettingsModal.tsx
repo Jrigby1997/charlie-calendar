@@ -441,9 +441,13 @@ export default function SettingsModal({ isOpen, onClose, onSettingsUpdate, onSho
 
     // Persist the freeze-dry toggle separately so a missing column (before its
     // migration is applied) can't fail the whole settings save.
-    await supabase.from('app_settings').update({ show_freeze_dry: showFreezeDry }).eq('user_id', user.id)
-
-    onShowToast?.('Settings saved successfully', 'success')
+    const { error: fdError } = await supabase.from('app_settings').update({ show_freeze_dry: showFreezeDry }).eq('user_id', user.id)
+    if (fdError) {
+      console.error('Error saving freeze-dry toggle:', fdError)
+      onShowToast?.('Saved, but the Freeze-drying toggle needs its database migration first', 'error')
+    } else {
+      onShowToast?.('Settings saved successfully', 'success')
+    }
     onSettingsUpdate()
     onClose()
   }
